@@ -3,6 +3,7 @@ import Accelerate
 import CoreAudio
 import Foundation
 import Speech
+import Synchronization
 
 // MARK: - MicrophoneCapture
 
@@ -36,7 +37,9 @@ final class MicrophoneCapture: @unchecked Sendable {
             object: engine,
             queue: nil
         ) { [weak self] _ in
-            self?.handleConfigurationChange()
+            self?.engineQueue.async { [weak self] in
+                self?.checkInput(configurationChanged: true)
+            }
         }
     }
 
@@ -44,7 +47,7 @@ final class MicrophoneCapture: @unchecked Sendable {
         if let observer = configChangeObserver {
             NotificationCenter.default.removeObserver(observer)
         }
-        reconfigureRetryTask?.cancel()
+        monitor?.cancel()
     }
 
     // MARK: Internal
@@ -54,9 +57,12 @@ final class MicrophoneCapture: @unchecked Sendable {
     let targetFormat: AVAudioFormat
     nonisolated(unsafe) private(set) var converter: AVAudioConverter
     nonisolated(unsafe) private var configChangeObserver: NSObjectProtocol?
-    nonisolated(unsafe) private var reconfigureRetryTask: Task<Void, Never>?
-    private let reconfigureLock = NSLock()
-    private let maxReconfigureAttempts = 5
+    // Serialize configuration notifications, timed retries and shutdown off the audio thread.
+    private let engineQueue = DispatchQueue(label: "chronixd.microphone.engine")
+    private var monitor: DispatchSourceTimer?
+    private var recovery = AudioInputRecovery()
+    private let lastBuffer = Mutex<TimeInterval?>(nil)
+    private var tapInstalled = true
 
     /// When true, audio buffers are discarded (not sent to speech recognizer).
     nonisolated(unsafe) var isMuted: Bool = false
@@ -91,45 +97,59 @@ final class MicrophoneCapture: @unchecked Sendable {
     }
 
     func stop() {
-        reconfigureRetryTask?.cancel()
-        audioEngine.stop()
-        inputContinuation.finish()
+        engineQueue.sync {
+            monitor?.cancel()
+            monitor = nil
+            recovery.stop()
+            audioEngine.stop()
+            inputContinuation.finish()
+        }
     }
 
     func start() throws {
-        do {
-            try audioEngine.start()
-        } catch {
-            throw CaptureError.microphonePermissionDenied
+        try engineQueue.sync {
+            do {
+                try audioEngine.start()
+            } catch {
+                throw CaptureError.microphonePermissionDenied
+            }
+            recovery.start(now: ProcessInfo.processInfo.systemUptime)
+            let timer = DispatchSource.makeTimerSource(queue: engineQueue)
+            timer.setEventHandler { [weak self] in self?.checkInput() }
+            timer.schedule(deadline: .now() + 1, repeating: .seconds(1))
+            monitor = timer
+            timer.resume()
         }
     }
 
     // MARK: Private
 
-    private func handleConfigurationChange() {
-        reconfigureLock.lock()
-        reconfigureRetryTask?.cancel()
-        let maxAttempts = maxReconfigureAttempts
-        reconfigureRetryTask = Task { [weak self] in
-            guard let self else { return }
-            for attempt in 1...maxAttempts {
-                if Task.isCancelled { return }
-                if self.tryReconfigure(attempt: attempt) { return }
-                try? await Task.sleep(nanoseconds: 500_000_000)
+    private func checkInput(configurationChanged: Bool = false) {
+        let now = ProcessInfo.processInfo.systemUptime
+        switch recovery.check(now: now, lastBuffer: lastBuffer.withLock { $0 }, configurationChanged: configurationChanged) {
+        case nil:
+            return
+        case .recovered:
+            FileHandle.standardError.write(Data("[capture] Audio input resumed\n".utf8))
+        case let .restart(attempt):
+            let reason = configurationChanged ? "configuration changed" : "no converted audio"
+            FileHandle.standardError.write(Data("[capture] Restarting audio engine (\(reason), attempt=\(attempt))\n".utf8))
+            let success = tryReconfigure(attempt: attempt)
+            recovery.didRestart(success: success, now: ProcessInfo.processInfo.systemUptime)
+            if !success && attempt < AudioInputRecovery.maxAttempts {
+                engineQueue.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
+                    self?.checkInput()
+                }
             }
-            FileHandle.standardError.write(Data(
-                "[capture] Audio engine reconfigure failed after \(maxAttempts) attempts; recording stopped\n".utf8
-            ))
         }
-        reconfigureLock.unlock()
     }
 
     private func tryReconfigure(attempt: Int) -> Bool {
-        reconfigureLock.lock()
-        defer { reconfigureLock.unlock() }
-
         let inputNode = audioEngine.inputNode
-        inputNode.removeTap(onBus: 0)
+        if tapInstalled {
+            inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
         audioEngine.stop()
 
         let newInputFormat = inputNode.outputFormat(forBus: 0)
@@ -153,10 +173,11 @@ final class MicrophoneCapture: @unchecked Sendable {
             self?.handleBuffer(buffer)
         }
 
+        tapInstalled = true
         do {
             try audioEngine.start()
             if isatty(STDERR_FILENO) != 0 {
-                FileHandle.standardError.write(Data("[capture] Audio engine restarted after configuration change (attempt=\(attempt), sampleRate=\(newInputFormat.sampleRate))\n".utf8))
+                FileHandle.standardError.write(Data("[capture] Audio engine started, waiting for audio (attempt=\(attempt), sampleRate=\(newInputFormat.sampleRate))\n".utf8))
             }
             return true
         } catch {
@@ -175,9 +196,7 @@ final class MicrophoneCapture: @unchecked Sendable {
               let silentBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: frameCapacity) else { return }
         silentBuffer.frameLength = frameCapacity
         // Buffer is already zero-filled on creation
-        inputContinuation.yield(AnalyzerInput(buffer: silentBuffer))
-        recordRMS(0, framesAdvanced: silentBuffer.frameLength)
-        onConvertedBuffer?(silentBuffer)
+        submit(silentBuffer, rms: 0)
     }
 
     private func handleBuffer(_ buffer: AVAudioPCMBuffer) {
@@ -230,10 +249,16 @@ final class MicrophoneCapture: @unchecked Sendable {
         }
 
         if error == nil, convertedBuffer.frameLength > 0 {
-            inputContinuation.yield(AnalyzerInput(buffer: convertedBuffer))
-            recordRMS(rms, framesAdvanced: convertedBuffer.frameLength)
-            onConvertedBuffer?(convertedBuffer)
+            submit(convertedBuffer, rms: rms)
         }
+    }
+
+    private func submit(_ buffer: AVAudioPCMBuffer, rms: Float) {
+        inputContinuation.yield(AnalyzerInput(buffer: buffer))
+        let now = ProcessInfo.processInfo.systemUptime
+        lastBuffer.withLock { $0 = now }
+        recordRMS(rms, framesAdvanced: buffer.frameLength)
+        onConvertedBuffer?(buffer)
     }
 
     /// Append the RMS sample at the midpoint of the most recently yielded buffer

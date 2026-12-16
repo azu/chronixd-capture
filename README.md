@@ -28,6 +28,8 @@ OPTIONS:
   -h, --help              Show help information.
 ```
 
+Capture checks microphone input every second. If no converted audio arrives for 30 seconds, it restarts the audio engine and rebuilds the input tap and converter. Failed starts are retried up to five times per round, 500 ms apart. After 30 seconds without audio, another round begins. Recovery is reported on stderr only when buffers resume. Silent and muted buffers count as progress. This check does not detect speech recognition failures while audio is still flowing.
+
 ### Context
 
 ```
