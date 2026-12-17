@@ -18,27 +18,32 @@ final class MicrophoneCapture: @unchecked Sendable {
 
         let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
-        guard inputFormat.sampleRate > 0 else {
+        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
             throw CaptureError.microphonePermissionDenied
         }
         guard let initialConverter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
             throw CaptureError.noCompatibleAudioFormat
         }
-        converter = initialConverter
-        inputSampleRate = inputFormat.sampleRate
         currentDeviceName = Self.currentInputDeviceName()
 
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
-            self?.handleBuffer(buffer)
+        installInput(on: engine, converter: initialConverter)
+    }
+
+    private func installInput(on engine: AVAudioEngine, converter: AVAudioConverter) {
+        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
+            self?.handleBuffer(buffer, converter: converter)
         }
 
+        tapInstalled = true
+        let generation = engineGeneration
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
             queue: nil
         ) { [weak self] _ in
             self?.engineQueue.async { [weak self] in
-                self?.checkInput(configurationChanged: true)
+                guard let self, generation == self.engineGeneration else { return }
+                self.checkInput(configurationChanged: true)
             }
         }
     }
@@ -52,17 +57,17 @@ final class MicrophoneCapture: @unchecked Sendable {
 
     // MARK: Internal
 
-    let audioEngine: AVAudioEngine
+    private var audioEngine: AVAudioEngine
+    private var engineGeneration = 0
     let inputContinuation: AsyncStream<AnalyzerInput>.Continuation
     let targetFormat: AVAudioFormat
-    nonisolated(unsafe) private(set) var converter: AVAudioConverter
     nonisolated(unsafe) private var configChangeObserver: NSObjectProtocol?
     // Serialize configuration notifications, timed retries and shutdown off the audio thread.
     private let engineQueue = DispatchQueue(label: "chronixd.microphone.engine")
     private var monitor: DispatchSourceTimer?
     private var recovery = AudioInputRecovery()
     private let lastBuffer = Mutex<TimeInterval?>(nil)
-    private var tapInstalled = true
+    private var tapInstalled = false
 
     /// When true, audio buffers are discarded (not sent to speech recognizer).
     nonisolated(unsafe) var isMuted: Bool = false
@@ -83,8 +88,6 @@ final class MicrophoneCapture: @unchecked Sendable {
 
     /// Current input device's localized name. nil if lookup fails.
     nonisolated(unsafe) private(set) var currentDeviceName: String?
-    /// Sample rate of the input format. Used to compute audio time for RMS samples.
-    nonisolated(unsafe) private var inputSampleRate: Double = 0
     /// Cumulative frames yielded to SpeechAnalyzer (in target sample rate units).
     /// Used as the audio timeline that aligns with `SpeechTranscriber.Result.range`.
     nonisolated(unsafe) private var framesSentToAnalyzer: AVAudioFramePosition = 0
@@ -101,7 +104,7 @@ final class MicrophoneCapture: @unchecked Sendable {
             monitor?.cancel()
             monitor = nil
             recovery.stop()
-            audioEngine.stop()
+            detachInput()
             inputContinuation.finish()
         }
     }
@@ -144,18 +147,28 @@ final class MicrophoneCapture: @unchecked Sendable {
         }
     }
 
-    private func tryReconfigure(attempt: Int) -> Bool {
-        let inputNode = audioEngine.inputNode
-        if tapInstalled {
-            inputNode.removeTap(onBus: 0)
-            tapInstalled = false
+    private func detachInput() {
+        engineGeneration += 1
+        if let observer = configChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            configChangeObserver = nil
         }
         audioEngine.stop()
+        if tapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+    }
 
+    private func tryReconfigure(attempt: Int) -> Bool {
+        // A route change can leave the previous graph unable to start (-10868).
+        detachInput()
+        audioEngine = AVAudioEngine()
+        let inputNode = audioEngine.inputNode
         let newInputFormat = inputNode.outputFormat(forBus: 0)
-        guard newInputFormat.sampleRate > 0 else {
+        guard newInputFormat.sampleRate > 0, newInputFormat.channelCount > 0 else {
             if isatty(STDERR_FILENO) != 0 {
-                FileHandle.standardError.write(Data("[capture] Reconfigure attempt \(attempt): input has no sample rate\n".utf8))
+                FileHandle.standardError.write(Data("[capture] Reconfigure attempt \(attempt): invalid input format: \(newInputFormat)\n".utf8))
             }
             return false
         }
@@ -165,15 +178,8 @@ final class MicrophoneCapture: @unchecked Sendable {
             }
             return false
         }
-        converter = newConverter
-        inputSampleRate = newInputFormat.sampleRate
         currentDeviceName = Self.currentInputDeviceName()
-
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
-            self?.handleBuffer(buffer)
-        }
-
-        tapInstalled = true
+        installInput(on: audioEngine, converter: newConverter)
         do {
             try audioEngine.start()
             if isatty(STDERR_FILENO) != 0 {
@@ -182,13 +188,13 @@ final class MicrophoneCapture: @unchecked Sendable {
             return true
         } catch {
             if isatty(STDERR_FILENO) != 0 {
-                FileHandle.standardError.write(Data("[capture] Reconfigure attempt \(attempt): engine.start() failed: \(error)\n".utf8))
+                FileHandle.standardError.write(Data("[capture] Reconfigure attempt \(attempt): engine.start() failed (input=\(newInputFormat)): \(error)\n".utf8))
             }
             return false
         }
     }
 
-    private func sendSilentBuffer(frameLength: AVAudioFrameCount) {
+    private func sendSilentBuffer(frameLength: AVAudioFrameCount, converter: AVAudioConverter) {
         let frameCapacity = AVAudioFrameCount(
             ceil(Double(frameLength) * targetFormat.sampleRate / converter.inputFormat.sampleRate)
         )
@@ -199,13 +205,13 @@ final class MicrophoneCapture: @unchecked Sendable {
         submit(silentBuffer, rms: 0)
     }
 
-    private func handleBuffer(_ buffer: AVAudioPCMBuffer) {
+    private func handleBuffer(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter) {
         if isMuted {
             inSpeech = false
             silenceStartTime = nil
             // Send a silent buffer to keep SpeechAnalyzer alive and avoid
             // internal CheckedThrowingContinuation leaks in the Speech framework.
-            sendSilentBuffer(frameLength: buffer.frameLength)
+            sendSilentBuffer(frameLength: buffer.frameLength, converter: converter)
             return
         }
         // Voice Activity Detection: detect silence → speech transition
