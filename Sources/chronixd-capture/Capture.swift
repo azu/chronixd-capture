@@ -266,10 +266,16 @@ struct Capture: AsyncParsableCommand {
             speakerIdentity = nil
         }
 
-        let capture = try MicrophoneCapture(
-            targetFormat: targetFormat,
-            inputContinuation: inputContinuation
-        )
+        let hasTerminal = isatty(STDIN_FILENO) != 0
+        nonisolated(unsafe) var originalTermios = termios()
+        if hasTerminal { tcgetattr(STDIN_FILENO, &originalTermios) }
+        let watchdog = AudioEngineWatchdog {
+            if hasTerminal { tcsetattr(STDIN_FILENO, TCSANOW, &originalTermios) }
+            AudioEngineWatchdog.relaunch()
+        }
+        let capture = try watchdog.watching {
+            try MicrophoneCapture(targetFormat: targetFormat, inputContinuation: inputContinuation, watchdog: watchdog)
+        }
 
         var diarizationAudioContinuation: AsyncStream<DiarizationAudioInput>.Continuation?
         let diarizationAudioTask: Task<Void, Never>?
@@ -325,7 +331,7 @@ struct Capture: AsyncParsableCommand {
             diarizationAudioTask = nil
         }
 
-        try capture.start()
+        try watchdog.watching { try capture.start() }
         try await analyzer.start(inputSequence: inputSequence)
         let engineStartUnixMs = Int64(Date().timeIntervalSince1970 * 1000)
 
@@ -347,10 +353,7 @@ struct Capture: AsyncParsableCommand {
         captureSignalWriteFD = signalPipe[1]
 
         // Suppress ^C echo
-        var originalTermios = termios()
-        let hasTerminal = isatty(STDIN_FILENO) != 0
         if hasTerminal {
-            tcgetattr(STDIN_FILENO, &originalTermios)
             var raw = originalTermios
             raw.c_lflag &= ~UInt(ECHOCTL)
             tcsetattr(STDIN_FILENO, TCSANOW, &raw)
@@ -661,6 +664,7 @@ struct Capture: AsyncParsableCommand {
         Task.detached {
             var buf: UInt8 = 0
             _ = read(signalReadFD, &buf, 1)
+            watchdog.stop()
             close(signalReadFD)
             close(captureSignalWriteFD)
             if restoreTerminal {

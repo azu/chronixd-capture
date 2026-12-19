@@ -10,7 +10,9 @@ import Synchronization
 final class MicrophoneCapture: @unchecked Sendable {
     // MARK: Lifecycle
 
-    init(targetFormat: AVAudioFormat, inputContinuation: AsyncStream<AnalyzerInput>.Continuation) throws {
+    init(targetFormat: AVAudioFormat, inputContinuation: AsyncStream<AnalyzerInput>.Continuation,
+         watchdog: AudioEngineWatchdog = AudioEngineWatchdog()) throws {
+        self.watchdog = watchdog
         self.targetFormat = targetFormat
         self.inputContinuation = inputContinuation
         let engine = AVAudioEngine()
@@ -26,15 +28,15 @@ final class MicrophoneCapture: @unchecked Sendable {
         }
         currentDeviceName = Self.currentInputDeviceName()
 
-        installInput(on: engine, converter: initialConverter)
+        installInput(on: engine, node: inputNode, converter: initialConverter)
     }
 
-    private func installInput(on engine: AVAudioEngine, converter: AVAudioConverter) {
-        engine.inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
+    private func installInput(on engine: AVAudioEngine, node: AVAudioInputNode, converter: AVAudioConverter) {
+        node.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
             self?.handleBuffer(buffer, converter: converter)
         }
 
-        tapInstalled = true
+        tappedNode = node
         let generation = engineGeneration
         configChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
@@ -43,7 +45,13 @@ final class MicrophoneCapture: @unchecked Sendable {
         ) { [weak self] _ in
             self?.engineQueue.async { [weak self] in
                 guard let self, generation == self.engineGeneration else { return }
-                self.checkInput(configurationChanged: true)
+                // The default route may briefly advertise 0 Hz / 0 channels.
+                self.routeChange += 1
+                let change = self.routeChange
+                self.engineQueue.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
+                    guard let self, generation == self.engineGeneration, change == self.routeChange else { return }
+                    self.checkInput(configurationChanged: true)
+                }
             }
         }
     }
@@ -59,6 +67,8 @@ final class MicrophoneCapture: @unchecked Sendable {
 
     private var audioEngine: AVAudioEngine
     private var engineGeneration = 0
+    private var routeChange = 0
+    private let watchdog: AudioEngineWatchdog
     let inputContinuation: AsyncStream<AnalyzerInput>.Continuation
     let targetFormat: AVAudioFormat
     nonisolated(unsafe) private var configChangeObserver: NSObjectProtocol?
@@ -67,7 +77,7 @@ final class MicrophoneCapture: @unchecked Sendable {
     private var monitor: DispatchSourceTimer?
     private var recovery = AudioInputRecovery()
     private let lastBuffer = Mutex<TimeInterval?>(nil)
-    private var tapInstalled = false
+    private var tappedNode: AVAudioInputNode?
 
     /// When true, audio buffers are discarded (not sent to speech recognizer).
     nonisolated(unsafe) var isMuted: Bool = false
@@ -100,6 +110,7 @@ final class MicrophoneCapture: @unchecked Sendable {
     }
 
     func stop() {
+        watchdog.stop()
         engineQueue.sync {
             monitor?.cancel()
             monitor = nil
@@ -137,7 +148,7 @@ final class MicrophoneCapture: @unchecked Sendable {
         case let .restart(attempt):
             let reason = configurationChanged ? "configuration changed" : "no converted audio"
             FileHandle.standardError.write(Data("[capture] Restarting audio engine (\(reason), attempt=\(attempt))\n".utf8))
-            let success = tryReconfigure(attempt: attempt)
+            let success = watchdog.watching { tryReconfigure(attempt: attempt) }
             recovery.didRestart(success: success, now: ProcessInfo.processInfo.systemUptime)
             if !success && attempt < AudioInputRecovery.maxAttempts {
                 engineQueue.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self] in
@@ -154,10 +165,9 @@ final class MicrophoneCapture: @unchecked Sendable {
             configChangeObserver = nil
         }
         audioEngine.stop()
-        if tapInstalled {
-            audioEngine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
-        }
+        // Looking up engine.inputNode again can block while the old route disappears.
+        tappedNode?.removeTap(onBus: 0)
+        tappedNode = nil
     }
 
     private func tryReconfigure(attempt: Int) -> Bool {
@@ -179,7 +189,7 @@ final class MicrophoneCapture: @unchecked Sendable {
             return false
         }
         currentDeviceName = Self.currentInputDeviceName()
-        installInput(on: audioEngine, converter: newConverter)
+        installInput(on: audioEngine, node: inputNode, converter: newConverter)
         do {
             try audioEngine.start()
             if isatty(STDERR_FILENO) != 0 {
